@@ -1,7 +1,7 @@
 # Snuzzle Kernel (ginkgo / Redmi Note 8 & 8T, Android 10, 4.14)
 
 KSU-free kernel tree based on an open-source ginkgo 4.14 A10 base.
-Status: not booted on a device yet. Treat every build as a test build.
+Status: boots on ginkgo (Redmi Note 8), Android 10 (4.14.203-Snuzzle, no root manager). Treat every build as a test build.
 
 ## What differs from the base
 - `vendor/ginkgo-snuzzle_defconfig`: copy of the base's `ginkgo-perf_defconfig` with
