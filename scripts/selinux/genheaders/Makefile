@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
 hostprogs-y	:= genheaders
+# Kernel headers go *after* the host libc's own: bionic's libc headers include
+# <linux/*.h> themselves and break if they pick up this tree's copies first.
+# Only capability.h is forced to this kernel's version (see compat/).
 HOST_EXTRACFLAGS += \
-	-I$(srctree)/include/uapi -I$(srctree)/include \
-	-I$(srctree)/security/selinux/include
+	-I$(srctree)/scripts/selinux/compat \
+	-idirafter $(srctree)/include/uapi -idirafter $(srctree)/include \
+	-idirafter $(srctree)/security/selinux/include
 
 always		:= $(hostprogs-y)
