@@ -21,6 +21,20 @@
 #include <sys/stat.h>
 #include <getopt.h>
 #include <elf.h>
+
+/* Some libcs (e.g. Android bionic in Termux) do not define these helpers. */
+#ifndef ELF32_ST_BIND
+#define ELF32_ST_BIND(x)((x) >> 4)
+#endif
+#ifndef ELF32_ST_TYPE
+#define ELF32_ST_TYPE(x)((x) & 0xf)
+#endif
+#ifndef ELF64_ST_BIND
+#define ELF64_ST_BIND(x)((x) >> 4)
+#endif
+#ifndef ELF64_ST_TYPE
+#define ELF64_ST_TYPE(x)((x) & 0xf)
+#endif
 #include <fcntl.h>
 #include <setjmp.h>
 #include <stdio.h>
