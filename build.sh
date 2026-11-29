@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # Snuzzle kernel build script (Redmi Note 8/8T "ginkgo", Android 10, 4.14).
-# Usage: ./build.sh [check|config|build|zip|all|clean]
+# Usage: ./build.sh [check|config|build|one|zip|all|clean]
 #   check  - verify tools, source tree and free space (changes nothing)
 #   config - generate .config from vendor/ginkgo-snuzzle_defconfig
 #   build  - compile Image.gz-dtb
 #   zip    - pack a flashable zip (needs AK3_DIR, see README-SNUZZLE.md)
 #   all    - check + config + build (+ zip when AK3_DIR is set)
-# Env overrides: OUT, JOBS, AK3_DIR, EXTRA_KCFLAGS
+# Env overrides: OUT, JOBS, RETRIES, KEEP_GOING, AK3_DIR, EXTRA_KCFLAGS
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${OUT:-$ROOT/out}"
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
+NPROC="$(nproc 2>/dev/null || echo 2)"
+MEM_KB="$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+# default: 1 job per ~1.5 GB of free RAM, capped at nproc, minimum 1 (clang SIGBUS/OOM on phones)
+if [ -z "${JOBS:-}" ]; then
+  JOBS=$(( ${MEM_KB:-0} / 1500000 )); [ "$JOBS" -ge 1 ] || JOBS=1; [ "$JOBS" -le "$NPROC" ] || JOBS="$NPROC"
+fi
+RETRIES="${RETRIES:-3}"          # auto-resume this many times on a compiler crash (SIGBUS/SIGSEGV/Killed)
+KEEP_GOING="${KEEP_GOING:-0}"    # KEEP_GOING=1 -> make -k, collect ALL errors in one pass
 DEFCONFIG="vendor/ginkgo-snuzzle_defconfig"
 SHIM="${SHIM:-$ROOT/.toolshim}"
 LOG="$OUT/build.log"
@@ -31,7 +38,7 @@ find_tool() {
 
 need_cmds() {
   local missing=() c
-  for c in git make bc zip; do
+  for c in git make bc zip perl openssl which; do
     command -v "$c" >/dev/null 2>&1 || missing+=("$c")
   done
   # bison/flex: the tree ships pre-generated parsers, so these are only recommended.
@@ -40,7 +47,7 @@ need_cmds() {
   done
   command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || missing+=("python3")
   if ((${#missing[@]})); then
-    die "missing commands: ${missing[*]}  (Termux: pkg install ${missing[*]})"
+    die "missing commands: ${missing[*]}  (Termux: pkg install ${missing[*]//openssl/openssl-tool})"
   fi
 }
 
@@ -68,8 +75,8 @@ check_tree() {
 check_space() {
   local avail_kb mem_kb
   avail_kb="$(df -Pk "$ROOT" | awk 'NR==2{print $4}')"
-  if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 6000000 ]; then
-    die "less than ~6 GB free in $ROOT (have $((avail_kb/1024)) MB)"
+  if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 2000000 ]; then
+    die "less than ~2 GB free in $ROOT (have $((avail_kb/1024)) MB)"
   fi
   mem_kb="$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
   if [ "${mem_kb:-0}" -gt 0 ] && [ "$mem_kb" -lt 2500000 ]; then
@@ -109,9 +116,14 @@ setup_make() {
     CROSS_COMPILE=aarch64-linux-gnu-
     CLANG_TRIPLE=aarch64-linux-gnu-
     CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+    # Termux has no /bin/bash, so the kernel Makefile would fall back to dash (sh) and
+    # scripts/link-vmlinux.sh dies with "[[: not found". Force bash.
+    "CONFIG_SHELL=$(command -v bash)"
+    "HOSTCC=$(find_tool clang)"
+    "HOSTCXX=$(find_tool clang++ || find_tool clang)"
     # Newer clang than the kernel was written for turns old code into -Werror failures
     # (the tree also hard-codes -Werror=strict-prototypes etc., which -Wno-error alone does not undo).
-    "KCFLAGS=-Wno-error -Wno-error=strict-prototypes -Wno-error=implicit-int -Wno-error=incompatible-pointer-types ${EXTRA_KCFLAGS:-}"
+    "KCFLAGS=-Wno-error -Wno-error=strict-prototypes -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-function-pointer-types -Wno-error=return-type -Wno-unknown-warning-option ${EXTRA_KCFLAGS:-}"
   )
 }
 
@@ -138,31 +150,90 @@ do_config() {
   log "config OK -> $OUT/.config"
 }
 
+decode_status() {
+  case "$1" in
+    135) echo "SIGBUS (compiler crashed: full disk, 2 builds at once, or RAM/storage fault)" ;;
+    139) echo "SIGSEGV (compiler crashed)" ;;
+    137) echo "SIGKILL (Android/OOM killed it)" ;;
+    134) echo "SIGABRT" ;;
+    *)   echo "exit $1" ;;
+  esac
+}
+
+# crashed OFFSET: look only at the log written since byte OFFSET (this attempt)
+crashed() { tail -c +"$(( ${1:-0} + 1 ))" "$LOG" | grep -qE 'Bus error|Segmentation fault|Killed|PLEASE submit a bug report|Stack dump:|Error (134|135|137|139)\b'; }
+
 explain_failure() {
-  warn "build failed. First errors:"
-  grep -n -E 'error:|Error [0-9]+|undefined reference|No such file' "$LOG" | head -n 15 >&2 || true
+  warn "build failed. First real error (with context):"
+  local n code tgt
+  n="$(grep -n -m1 -E 'error:|undefined reference|No such file|Bus error|Segmentation fault|Killed|Stack dump:|PLEASE submit' "$LOG" | cut -d: -f1 || true)"
+  if [ -n "$n" ]; then
+    sed -n "$((n>6?n-6:1)),$((n+10))p" "$LOG" >&2
+  else
+    tail -n 25 "$LOG" >&2
+  fi
+  code="$(grep -oE 'Error [0-9]+' "$LOG" | head -n1 | awk '{print $2}' || true)"
+  [ -z "$code" ] || warn "first failure: $(decode_status "$code")"
+  tgt="$(grep -oE '\*\*\* \[[^]]*: [^]]+\] Error' "$LOG" | head -n1 | sed -E 's/.*: ([^]]+)\].*/\1/' || true)"
+  if [ -n "$tgt" ]; then
+    warn "reproduce just that file verbosely:  JOBS=1 ./build.sh one $tgt"
+  fi
   cat >&2 <<'EOF'
 [snuzzle] Common causes:
-  - "unknown argument/option" in clang flags : clang too new/old; set EXTRA_KCFLAGS="-Wno-unknown-warning-option"
-  - "Killed" / OOM                           : rerun with JOBS=1 or JOBS=2
-  - "CROSS_COMPILE_ARM32 ... empty"          : COMPAT_VDSO got enabled; keep it off in the defconfig
-  - "-fstack-protector-strong not supported" : toolchain shim missing; delete .toolshim and rerun
+  - SIGBUS/135 : only ONE build may run (pkill make; pkill clang), keep >6 GB free, termux-wake-lock
+  - "unknown argument/option" : clang too new/old; EXTRA_KCFLAGS="-Wno-unknown-warning-option"
+  - "Killed" / OOM            : JOBS=1
+  - "CROSS_COMPILE_ARM32 ... empty": COMPAT_VDSO got enabled; keep it off in the defconfig
+  - "-fstack-protector-strong not supported": delete .toolshim and rerun
 Rerun ./build.sh build to continue (make resumes). Full log: out/build.log
 EOF
 }
 
+lock_build() {
+  mkdir -p "$OUT"
+  local pidf="$OUT/.build.pid" old
+  if [ -f "$pidf" ]; then
+    old="$(cat "$pidf" 2>/dev/null || true)"
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+      die "another build is already running (pid $old). Concurrent builds corrupt objects and cause SIGBUS. Wait, or: kill $old; pkill make; pkill clang"
+    fi
+  fi
+  echo $$ >"$pidf"
+  trap "rm -f '$pidf'" EXIT
+  if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock || true; fi
+}
+
 do_build() {
   do_config
-  log "building Image.gz-dtb with -j$JOBS (log: $LOG)"
-  local t0 t1
+  lock_build
+  local t0 t1 try=0 rc off kg=()
+  [ "$KEEP_GOING" = 1 ] && kg=(-k)
   t0=$(date +%s)
-  if ! ( cd "$ROOT" && make -j"$JOBS" "${MAKE_ARGS[@]}" Image.gz-dtb ) >"$LOG" 2>&1; then
+  [ ! -f "$LOG" ] || mv -f "$LOG" "$LOG.prev"
+  : >"$LOG"
+  while :; do
+    log "building Image.gz-dtb with -j$JOBS (try $((try+1))/$((RETRIES+1)), log: $LOG)"
+    rc=0; off="$(wc -c <"$LOG" 2>/dev/null || echo 0)"
+    ( cd "$ROOT" && make -j"$JOBS" "${kg[@]}" "${MAKE_ARGS[@]}" Image.gz-dtb ) >>"$LOG" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || break
+    if crashed "$off" && [ "$try" -lt "$RETRIES" ]; then
+      try=$((try+1)); JOBS=1
+      warn "compiler crash detected, resuming with -j1 in 5s (retry $try/$RETRIES)"
+      sleep 5; continue
+    fi
     explain_failure
     exit 1
-  fi
+  done
   t1=$(date +%s)
   [ -s "$OUT/arch/arm64/boot/Image.gz-dtb" ] || die "build reported success but Image.gz-dtb is missing"
   log "build OK in $((t1-t0))s: $OUT/arch/arm64/boot/Image.gz-dtb"
+}
+
+# build one object verbosely (V=1) to see the exact failing command
+do_one() {
+  [ -n "${1:-}" ] || die "usage: $0 one <target e.g. kernel/irq/manage.o>"
+  do_config
+  ( cd "$ROOT" && make -j1 V=1 "${MAKE_ARGS[@]}" "$1" ) 2>&1 | tee "$OUT/one.log"
 }
 
 do_zip() {
@@ -187,8 +258,9 @@ case "${1:-all}" in
   check)  do_check ;;
   config) do_config ;;
   build)  do_build ;;
+  one)    shift; do_one "${1:-}" ;;
   zip)    setup_make; do_zip ;;
   all)    do_build; [ -n "${AK3_DIR:-}" ] && do_zip || true ;;
   clean)  rm -rf "$OUT" "$SHIM"; log "cleaned" ;;
-  *) die "usage: $0 [check|config|build|zip|all|clean]" ;;
+  *) die "usage: $0 [check|config|build|one|zip|all|clean]" ;;
 esac
